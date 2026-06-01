@@ -8,6 +8,8 @@ secp256k1 = {version = "0.22.1", features = ["rand"]}
 rand = {version = "0.6", features = ["std"]}
 sha3 = "0.10"
 num_cpus = "1.13.1"
+clap = { version = "4.6.1", features = ["derive"] }
+ctrlc = "3.5.2"
 
 [profile.release]
 lto = true

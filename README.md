@@ -7,7 +7,9 @@ finds interesting addresses very quickly
 ```
 eth-address-miner
 > searching for prefix: deadb
-> number of cpus: 8
+> case sensitive: yes
+> estimated difficulty: 16^5 (1048576) attempts
+> worker threads: 8
 
 [0] iterations / sec = 339643, total iterations = 340127
 [1] iterations / sec = 338145, total iterations = 678338
@@ -27,3 +29,29 @@ cargo build --release
 cd target/release
 ./eth-address-miner deadb
 ```
+
+Patterns are hex only and may include an optional `0x`. By default, matching is case-sensitive against the EIP-55 checksummed address:
+
+```
+./eth-address-miner 0xDeAd
+```
+
+Use `--case-insensitive` to ignore checksum casing and match hex only:
+
+```
+./eth-address-miner 0xDEAD --case-insensitive
+```
+
+Use `--suffix` to search at the end of the address instead:
+
+```
+./eth-address-miner BeEf --suffix
+```
+
+Use `--threads` to choose the number of worker threads:
+
+```
+./eth-address-miner deadb --threads 4
+```
+
+Run `./eth-address-miner --help` for all options. Press `Ctrl-C` to stop cleanly.

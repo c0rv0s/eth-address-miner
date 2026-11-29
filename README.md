@@ -42,7 +42,13 @@ Use `--case-insensitive` to ignore checksum casing and match hex only:
 ./eth-address-miner 0xDEAD --case-insensitive
 ```
 
-Use `--suffix` to search at the end of the address instead:
+Provide a value to `--suffix` to require both a prefix and a suffix.
+
+```
+./eth-address-miner B00F --suffix F00B
+```
+
+For a suffix-only search, pass `--suffix` without a value.
 
 ```
 ./eth-address-miner BeEf --suffix

@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{error::ErrorKind, CommandFactory, Parser};
 use rand::rngs::OsRng;
 use secp256k1::Secp256k1;
 use sha3::{Digest, Keccak256};
@@ -13,7 +13,7 @@ use std::vec::Vec;
 
 const ADDRESS_HEX_LEN: usize = 40;
 const ITERATION_FLUSH_INTERVAL: usize = 4096;
-const LONG_PREFIX_WARNING_LEN: usize = 10;
+const LONG_PATTERN_WARNING_LEN: usize = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SearchPattern {
@@ -22,34 +22,43 @@ struct SearchPattern {
     nibbles: Vec<u8>,
 }
 
+impl SearchPattern {
+    fn display(&self, case_sensitive: bool) -> &str {
+        if case_sensitive {
+            &self.text
+        } else {
+            &self.normalized_text
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SearchMode {
     Prefix,
     Suffix,
 }
 
-impl SearchMode {
-    fn label(self) -> &'static str {
-        match self {
-            SearchMode::Prefix => "prefix",
-            SearchMode::Suffix => "suffix",
-        }
-    }
+#[derive(Clone, Debug)]
+struct Search {
+    prefix: Option<SearchPattern>,
+    suffix: Option<SearchPattern>,
+    case_sensitive: bool,
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "eth-address-miner",
     version,
-    about = "Find Ethereum vanity addresses by hex prefix or suffix."
+    about = "Find Ethereum vanity addresses by hex prefix, suffix, or both."
 )]
 struct Cli {
     #[arg(
         value_name = "PATTERN",
         value_parser = parse_pattern,
-        help = "Hex address pattern to search for. Accepts an optional 0x prefix."
+        required_unless_present = "suffix",
+        help = "Hex prefix to find. Accepts an optional 0x prefix."
     )]
-    pattern: SearchPattern,
+    pattern: Option<SearchPattern>,
 
     #[arg(
         short = 'j',
@@ -59,11 +68,37 @@ struct Cli {
     )]
     threads: Option<NonZeroUsize>,
 
-    #[arg(long, help = "Search for the pattern at the end of the address.")]
-    suffix: bool,
+    #[arg(
+        long,
+        value_name = "SUFFIX",
+        value_parser = parse_pattern,
+        help = "Hex suffix to find. With no value, use the positional pattern as the suffix."
+    )]
+    suffix: Option<Option<SearchPattern>>,
 
     #[arg(long, help = "Ignore EIP-55 checksum casing and match hex only.")]
     case_insensitive: bool,
+}
+
+impl Cli {
+    fn into_search(self) -> Result<Search, clap::Error> {
+        let (prefix, suffix) = match self.suffix {
+            Some(None) => (None, self.pattern),
+            suffix => (self.pattern, suffix.flatten()),
+        };
+        if prefix.is_none() && suffix.is_none() {
+            return Err(Self::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "provide a hex pattern to search for",
+            ));
+        }
+
+        Ok(Search {
+            prefix,
+            suffix,
+            case_sensitive: !self.case_insensitive,
+        })
+    }
 }
 
 fn is_hex(s: &str) -> bool {
@@ -167,43 +202,53 @@ fn checksum_address(lower_hex_address: &str) -> String {
         .collect()
 }
 
-fn case_sensitive_match(address_bytes: &[u8], pattern: &SearchPattern, mode: SearchMode) -> bool {
-    let address = format_hex(address_bytes);
-    let checksummed_address = checksum_address(&address);
-    match mode {
-        SearchMode::Prefix => checksummed_address.starts_with(&pattern.text),
-        SearchMode::Suffix => checksummed_address.ends_with(&pattern.text),
+impl Search {
+    fn pattern_text(&self) -> (&str, &str) {
+        (
+            self.prefix
+                .as_ref()
+                .map_or("", |pattern| pattern.display(self.case_sensitive)),
+            self.suffix
+                .as_ref()
+                .map_or("", |pattern| pattern.display(self.case_sensitive)),
+        )
+    }
+
+    fn matches(&self, address_bytes: &[u8]) -> bool {
+        if self.prefix.as_ref().is_some_and(|pattern| {
+            !matches_pattern(address_bytes, &pattern.nibbles, SearchMode::Prefix)
+        }) || self.suffix.as_ref().is_some_and(|pattern| {
+            !matches_pattern(address_bytes, &pattern.nibbles, SearchMode::Suffix)
+        }) {
+            return false;
+        }
+
+        if !self.case_sensitive {
+            return true;
+        }
+
+        let checksummed_address = checksum_address(&format_hex(address_bytes));
+        let (prefix, suffix) = self.pattern_text();
+        checksummed_address.starts_with(prefix) && checksummed_address.ends_with(suffix)
     }
 }
 
-fn matches_search(
-    address_bytes: &[u8],
-    pattern: &SearchPattern,
-    mode: SearchMode,
-    case_sensitive: bool,
-) -> bool {
-    if !matches_pattern(address_bytes, &pattern.nibbles, mode) {
-        return false;
-    }
-
-    !case_sensitive || case_sensitive_match(address_bytes, pattern, mode)
-}
-
-fn estimated_difficulty(pattern: &SearchPattern, case_sensitive: bool) -> String {
+fn estimated_difficulty(prefix: &str, suffix: &str, case_sensitive: bool) -> String {
+    let hex_len = prefix.len() + suffix.len();
     let case_sensitive_letters = if case_sensitive {
-        pattern
-            .text
+        prefix
             .bytes()
+            .chain(suffix.bytes())
             .filter(|byte| byte.is_ascii_alphabetic())
             .count()
     } else {
         0
     };
-    let exponent = (pattern.text.len() * 4) + case_sensitive_letters;
+    let exponent = (hex_len * 4) + case_sensitive_letters;
     let expression = if case_sensitive_letters > 0 {
-        format!("16^{} * 2^{}", pattern.text.len(), case_sensitive_letters)
+        format!("16^{} * 2^{}", hex_len, case_sensitive_letters)
     } else {
-        format!("16^{}", pattern.text.len())
+        format!("16^{}", hex_len)
     };
 
     if exponent <= 127 {
@@ -248,13 +293,7 @@ fn manager(iterations: Arc<AtomicUsize>, stop: Arc<AtomicBool>) {
     }
 }
 
-fn find(
-    pattern: SearchPattern,
-    mode: SearchMode,
-    case_sensitive: bool,
-    iterations: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-) {
+fn find(search: Search, iterations: Arc<AtomicUsize>, stop: Arc<AtomicBool>) {
     let secp = Secp256k1::new();
     let mut rng = OsRng::new().expect("OsRng");
     let mut local_iterations = 0;
@@ -268,13 +307,11 @@ fn find(
         let hash_result = hasher.finalize();
         let address_bytes = &hash_result[12..];
 
-        if matches_search(address_bytes, &pattern, mode, case_sensitive)
-            && !stop.swap(true, Ordering::Relaxed)
-        {
+        if search.matches(address_bytes) && !stop.swap(true, Ordering::Relaxed) {
             println!("\n\x1b[32mmatch found!\x1b[0m");
             println!("private key: 0x{}", private_key.display_secret());
             println!("public key: 0x{}", public_key);
-            if case_sensitive {
+            if search.case_sensitive {
                 println!(
                     "address: 0x{}",
                     checksum_address(&format_hex(address_bytes))
@@ -298,16 +335,23 @@ fn find(
 
 fn main() {
     let cli = Cli::parse();
-    let mode = if cli.suffix {
-        SearchMode::Suffix
-    } else {
-        SearchMode::Prefix
-    };
-    let case_sensitive = !cli.case_insensitive;
     let num_threads = cli
         .threads
         .map(NonZeroUsize::get)
         .unwrap_or_else(num_cpus::get);
+    let search = cli.into_search().unwrap_or_else(|error| error.exit());
+    let (prefix, suffix) = search.pattern_text();
+    let total_len = prefix.len() + suffix.len();
+    let overlap = total_len.saturating_sub(ADDRESS_HEX_LEN);
+    if !prefix.ends_with(&suffix[..overlap]) {
+        Cli::command()
+            .error(
+                ErrorKind::ValueValidation,
+                "prefix and suffix disagree where they overlap",
+            )
+            .exit();
+    }
+
     let iterations = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
@@ -315,24 +359,23 @@ fn main() {
     install_ctrl_c_handler(stop.clone(), interrupted.clone());
 
     println!("eth-address-miner");
-    let display_pattern = if case_sensitive {
-        &cli.pattern.text
-    } else {
-        &cli.pattern.normalized_text
-    };
-    println!("> searching for {}: {}", mode.label(), display_pattern);
+    for (label, pattern) in [("prefix", prefix), ("suffix", suffix)] {
+        if !pattern.is_empty() {
+            println!("> searching for {}: {}", label, pattern);
+        }
+    }
     println!(
         "> case sensitive: {}",
-        if case_sensitive { "yes" } else { "no" }
+        if search.case_sensitive { "yes" } else { "no" }
     );
     println!(
         "> estimated difficulty: {}",
-        estimated_difficulty(&cli.pattern, case_sensitive)
+        estimated_difficulty(prefix, &suffix[overlap..], search.case_sensitive)
     );
-    if cli.pattern.text.len() >= LONG_PREFIX_WARNING_LEN {
+    if total_len - overlap >= LONG_PATTERN_WARNING_LEN {
         println!(
             "> warning: patterns of {}+ hex characters can take a very long time on CPU",
-            LONG_PREFIX_WARNING_LEN
+            LONG_PATTERN_WARNING_LEN
         );
     }
     println!("> worker threads: {}\n", num_threads);
@@ -340,11 +383,11 @@ fn main() {
     let mut threads: Vec<thread::JoinHandle<()>> = Vec::new();
 
     for _ in 0..num_threads {
-        let my_pattern = cli.pattern.clone();
+        let my_search = search.clone();
         let my_iterations = iterations.clone();
         let my_stop = stop.clone();
         threads.push(thread::spawn(move || {
-            find(my_pattern, mode, case_sensitive, my_iterations, my_stop);
+            find(my_search, my_iterations, my_stop);
         }));
     }
 
@@ -508,6 +551,13 @@ mod tests {
             .collect()
     }
 
+    fn parse_search(args: &[&str]) -> Search {
+        Cli::try_parse_from(std::iter::once("eth-address-miner").chain(args.iter().copied()))
+            .unwrap()
+            .into_search()
+            .unwrap()
+    }
+
     #[test]
     fn formats_eip_55_checksum_address() {
         assert_eq!(
@@ -518,43 +568,53 @@ mod tests {
 
     #[test]
     fn case_sensitive_prefix_matches_checksum_case() {
-        let pattern = parse_pattern("52908400098527886E").unwrap();
+        let search = parse_search(&["52908400098527886E"]);
         let address = hex_bytes("52908400098527886e0f7030069857d2e4169ee7");
 
-        assert!(matches_search(&address, &pattern, SearchMode::Prefix, true));
+        assert!(search.matches(&address));
     }
 
     #[test]
     fn case_sensitive_prefix_rejects_wrong_checksum_case() {
-        let pattern = parse_pattern("52908400098527886e").unwrap();
+        let search = parse_search(&["52908400098527886e"]);
         let address = hex_bytes("52908400098527886e0f7030069857d2e4169ee7");
 
-        assert!(!matches_search(
-            &address,
-            &pattern,
-            SearchMode::Prefix,
-            true
-        ));
+        assert!(!search.matches(&address));
     }
 
     #[test]
     fn case_sensitive_suffix_matches_checksum_case() {
-        let pattern = parse_pattern("4169EE7").unwrap();
         let address = hex_bytes("52908400098527886e0f7030069857d2e4169ee7");
 
-        assert!(matches_search(&address, &pattern, SearchMode::Suffix, true));
+        assert!(parse_search(&["4169EE7", "--suffix"]).matches(&address));
+        assert!(parse_search(&["--suffix", "4169EE7"]).matches(&address));
+    }
+
+    #[test]
+    fn combined_search_requires_both_ends() {
+        let address = hex_bytes("52908400098527886e0f7030069857d2e4169ee7");
+
+        assert!(parse_search(&["0x52908400098527886E", "--suffix", "0XEE7"]).matches(&address));
+        assert!(!parse_search(&["52908400098527886E", "--suffix", "EE8"]).matches(&address));
+        assert!(!parse_search(&["528", "--suffix", "EE7"]).matches(&address));
+        assert!(!parse_search(&["52908400098527886E", "--suffix", "ee7"]).matches(&address));
+        assert!(parse_search(&[
+            "52908400098527886e",
+            "--suffix",
+            "ee7",
+            "--case-insensitive"
+        ])
+        .matches(&address));
     }
 
     #[test]
     fn case_sensitive_difficulty_includes_letter_case_cost() {
-        let pattern = parse_pattern("aF9").unwrap();
-
         assert_eq!(
-            estimated_difficulty(&pattern, true),
+            estimated_difficulty("a", "F9", true),
             "16^3 * 2^2 (16384) attempts"
         );
         assert_eq!(
-            estimated_difficulty(&pattern, false),
+            estimated_difficulty("a", "F9", false),
             "16^3 (4096) attempts"
         );
     }
